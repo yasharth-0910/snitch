@@ -228,9 +228,9 @@ def test_capture_ready_from_stream_without_banner(tmp_path):
 
 def test_capture_without_flush_gives_clear_error(tmp_path, monkeypatch):
     """The live bug: tcpdump says it's listening but never writes. Error must say why."""
-    import snitch.capture.macos_pktap as pktap
+    import snitch.capture.base as base
 
-    monkeypatch.setattr(pktap.signal, "SIGUSR2", signal.SIGWINCH)  # flush signal goes nowhere
+    monkeypatch.setattr(base.signal, "SIGUSR2", signal.SIGWINCH)  # flush signal goes nowhere
     cmd = _fake_tcpdump(tmp_path, macos_like_capture(), stats="11 packets captured\n")
     cap = PktapCapture(cmd=cmd)
     cap.start()
@@ -311,6 +311,9 @@ def test_run_spawn_failure_stops_capture_and_exits_2(monkeypatch, capsys, exc):
             pass
 
         def start(self):
+            pass
+
+        def poll(self, pids):
             pass
 
         def stop(self, drain=0.25):

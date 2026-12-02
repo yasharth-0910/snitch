@@ -51,6 +51,9 @@ def fake_run(monkeypatch):
         def start(self):
             calls["started"] = True
 
+        def poll(self, pids):
+            calls["polled"] = set(pids)
+
         def stop(self, drain=0.25):
             if calls["save_pcap"]:
                 Path(calls["save_pcap"]).write_bytes(b"saved")

@@ -6,14 +6,16 @@ import argparse
 import os
 import shlex
 import sys
+from collections.abc import Callable
 
 from snitch import __version__
-from snitch.capture.base import CaptureError
+from snitch.capture import make_capture
+from snitch.capture.base import CaptureBackend, CaptureError
 from snitch.capture.pcap_reader import PcapError, read_packets
 from snitch.flows import build_flows, select_flows
 from snitch.models import AuditReport, FlowEvent, Policy
 from snitch.policy import PolicyError, build_policy, evaluate
-from snitch.process import give_to_invoking_user, run_target
+from snitch.process import TargetResult, give_to_invoking_user, pid_alive, run_target, watch_pid
 from snitch.report import render, to_json, write_json
 
 EXIT_CLEAN, EXIT_LEAK, EXIT_ERROR = 0, 1, 2
@@ -57,8 +59,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--save-pcap", metavar="FILE")
     run.add_argument("cmd", nargs=argparse.REMAINDER, help="-- command to run")
 
-    attach = sub.add_parser("attach", parents=[common], help="audit a running process tree")
-    attach.add_argument("--pid", type=int, required=True)
+    attach = sub.add_parser("attach", parents=[common],
+                            help="audit a running process tree until it exits or Ctrl+C")
+    attach.add_argument("--pid", type=int, required=True, help="root pid to follow")
+    attach.add_argument("--save-pcap", metavar="FILE")
 
     inspect = sub.add_parser("inspect", parents=[common], help="audit a saved pcap/pcapng")
     inspect.add_argument("file")
@@ -73,10 +77,10 @@ def _error(msg: str) -> int:
     return EXIT_ERROR
 
 
-def _replay_hint(args: argparse.Namespace, pids: list[int]) -> str:
+def _replay_hint(args: argparse.Namespace, pids: list[int], pids_in_file: bool = True) -> str:
     """snitch inspect command that reproduces this run's verdict from the saved capture."""
     cmd = ["snitch", "inspect", args.save_pcap]
-    if pids:
+    if pids and pids_in_file:
         cmd += ["--pid", ",".join(map(str, pids))]
     if args.policy:
         cmd += ["--policy", args.policy]
@@ -86,12 +90,16 @@ def _replay_hint(args: argparse.Namespace, pids: list[int]) -> str:
         cmd += ["--allow-host", host]
     for cidr in args.allow_cidr:
         cmd += ["--allow-cidr", cidr]
-    return f"saved capture: {args.save_pcap}\nreplay this run: {shlex.join(cmd)}"
+    hint = f"saved capture: {args.save_pcap}\nreplay this run: {shlex.join(cmd)}"
+    if not pids_in_file:
+        hint += ("\n(this capture has no per-process info, so the replay shows every app's "
+                 "traffic, not just the target's)")
+    return hint
 
 
 def _finish(command: str, source: str, policy: Policy, flows: list[FlowEvent],
             args: argparse.Namespace, target_exit_code: int | None = None,
-            target_pids: list[int] | None = None) -> int:
+            target_pids: list[int] | None = None, pids_in_file: bool = True) -> int:
     json_path = args.json
     saved = getattr(args, "save_pcap", None)
     packets = sum(f.packets for f in flows)
@@ -102,7 +110,7 @@ def _finish(command: str, source: str, policy: Policy, flows: list[FlowEvent],
         return report.exit_code
     render(report)
     if saved:
-        print(_replay_hint(args, report.target_pids))
+        print(_replay_hint(args, report.target_pids, pids_in_file))
     if json_path:
         try:
             write_json(report, json_path)
@@ -126,54 +134,75 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     except OSError as e:
         return _error(f"{args.file}: {e.strerror}")
     pids = {p for group in args.pid for p in group}
+    if pids and flows and not any(f.pids or f.epids for f in flows):
+        # Filtering would drop everything and print a false CLEAN.
+        return _error(f"{args.file} has no per-process info (only macOS pktap captures "
+                      "do), so --pid can't filter it; run without --pid to audit all traffic")
     if pids:
         flows = select_flows(flows, pids)
     return _finish("inspect", args.file, policy, flows, args, target_pids=sorted(pids))
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    from snitch.capture.macos_pktap import PktapCapture
-
-    cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
-    if not cmd:
-        return _error("nothing to run: snitch run [options] -- <command> [args...]")
-    if sys.platform != "darwin":
-        return _error("snitch run supports macOS only for now (Linux lands in M3)")
-    if os.geteuid() != 0:
-        return _error("packet capture needs root: sudo snitch run -- " + shlex.join(cmd))
+def _live(args: argparse.Namespace, command: str, source: str, sudo_hint: str, what: str,
+          track: Callable[[CaptureBackend], TargetResult]) -> int:
+    """Shared by run and attach: policy, capture, track the tree, drain, report."""
     try:
         policy = _policy(args)
-    except PolicyError as e:
+        capture = make_capture(args.save_pcap)
+    except (PolicyError, CaptureError) as e:
         return _error(str(e))
-
-    capture = PktapCapture(args.save_pcap)
+    if os.geteuid() != 0:
+        return _error(f"packet capture needs root: sudo {sudo_hint}")
     try:
         capture.start()
     except CaptureError as e:
         return _error(str(e))
-    result, launch_error = None, None
+
+    result, problem, packets = None, None, []
     try:
-        # With --json -, the target's own output must not land in our JSON stdout.
-        result = run_target(cmd, exclude={capture.pid}, stdout=2 if args.json == "-" else None)
+        result = track(capture)
     except (OSError, ValueError) as e:
         detail = e.strerror if isinstance(e, OSError) and e.strerror else e
-        launch_error = f"cannot run {cmd[0]}: {detail}"
+        problem = f"cannot {what}: {detail}"
     finally:
         try:
             packets = capture.stop()
         except CaptureError as e:
-            launch_error = launch_error or str(e)
+            problem = problem or str(e)
         if args.save_pcap:
             give_to_invoking_user(args.save_pcap)
-    if launch_error or result is None:
-        return _error(launch_error or "target did not run")
+    if problem or result is None:
+        return _error(problem or f"could not {what}")
 
     flows, _ = build_flows(packets)
     flows = select_flows(flows, result.pids)
     if result.interrupted:
-        print("snitch: target interrupted, reporting what was captured", file=sys.stderr)
-    return _finish("run", shlex.join(cmd), policy, flows, args, result.returncode,
-                   sorted(result.pids))
+        print(f"snitch: {command} interrupted, reporting what was captured", file=sys.stderr)
+    return _finish(command, source, policy, flows, args, result.returncode, sorted(result.pids),
+                   getattr(capture, "SAVES_PROCESS_INFO", True))
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
+    if not cmd:
+        return _error("nothing to run: snitch run [options] -- <command> [args...]")
+    # With --json -, the target's own output must not land in our JSON stdout.
+    stdout = 2 if args.json == "-" else None
+    return _live(args, "run", shlex.join(cmd), "snitch run -- " + shlex.join(cmd),
+                 f"run {cmd[0]}",
+                 lambda cap: run_target(cmd, exclude={cap.pid}, stdout=stdout, on_poll=cap.poll))
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    pid = args.pid
+    if pid <= 0:
+        return _error(f"--pid must be a positive process id, got {pid}")
+    if pid == os.getpid():
+        return _error("refusing to attach to snitch itself")
+    if not pid_alive(pid):
+        return _error(f"no such process: {pid}")
+    return _live(args, "attach", f"pid {pid}", f"snitch attach --pid {pid}", f"attach to {pid}",
+                 lambda cap: watch_pid(pid, exclude={cap.pid}, on_poll=cap.poll))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_inspect(args)
     if args.command == "run":
         return cmd_run(args)
-    return _error("'snitch attach' is not implemented yet (lands in M3)")
+    return cmd_attach(args)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ name = "snitch"
 version = "0.1.0"
 description = "Zero-egress network auditor CLI for local AI tools, scripts, and binaries."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Yasharth Singh", email = "yasharthsingh0910@gmail.com" }
 ]

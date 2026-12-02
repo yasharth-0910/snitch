@@ -8,3 +8,15 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+
+# Captures and local audit output (may contain other apps' traffic)
+*.pcap
+*.pcapng
+report*.json
+snitch-*.json
+/reports/
+/scratch/

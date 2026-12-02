@@ -1,9 +1,10 @@
 # snitch
 
-Zero-egress network auditor for local AI tools, scripts and binaries on macOS.
+Zero-egress network auditor for local AI tools, scripts and binaries on macOS and Linux.
 
-`snitch` runs a command, captures every packet the kernel attributes to that command's
-process tree (via macOS `pktap`), decodes DNS, TLS ClientHello SNI and plaintext HTTP in pure
+`snitch` runs a command (or attaches to one that's already running), captures every packet
+that belongs to its process tree (kernel-stamped via `pktap` on macOS, matched through `/proc`
+socket tables on Linux), decodes DNS, TLS ClientHello SNI and plaintext HTTP in pure
 Python, checks each flow against an allowlist, and exits non-zero if anything left the machine
 that shouldn't have.
 
@@ -12,7 +13,8 @@ the packet level, including the 10ms DNS lookups that `lsof`/`netstat` polling n
 
 ## Install
 
-Needs macOS, Python 3.13 and [uv](https://docs.astral.sh/uv/).
+Needs macOS or Linux, Python 3.13, [uv](https://docs.astral.sh/uv/) and `tcpdump`
+(built into macOS; `sudo apt install tcpdump` or similar on Linux).
 
 ```bash
 git clone https://github.com/yasharth-0910/snitch.git
@@ -24,8 +26,8 @@ The only runtime dependency is `rich`. Every packet parser is hand-written with 
 
 ## Quickstart
 
-Packet capture needs root, so `run` goes through `sudo`. The command you audit does **not**
-run as root (see [macOS notes](#macos-notes)).
+Packet capture needs root, so `run` and `attach` go through `sudo`. The command you audit
+does **not** run as root (see [macOS notes](#macos-notes)).
 
 **Something that stays offline:**
 
@@ -107,6 +109,21 @@ whatever else was talking. `--pid` scopes `inspect` back to the audited process 
 uv run snitch inspect evidence.pcapng --pid 47419
 ```
 
+**Audit something that's already running:**
+
+```bash
+pgrep -f "ollama serve"        # say it prints 48210
+sudo uv run snitch attach --pid 48210 --save-pcap ollama.pcapng
+```
+
+`attach` follows that pid and every child it starts (or started before you attached), until
+the process exits or you press Ctrl+C. Ctrl+C ends the audit, not the process: the attached
+program keeps running. Then you get the same table, replay hint and exit code as `run`.
+In the JSON, `command` is `"attach"` and `target_exit_code` is `null`, since snitch doesn't own
+the process and never sees its exit status.
+
+A pid that's `0`, negative, snitch's own, or not running is exit `2` before any capture starts.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -186,6 +203,43 @@ Top level: `verdict`, `exit_code`, `target_exit_code`, `command`, `source`, `sav
 - `dns_names` is the reverse direction: names whose DNS answers pointed at this flow's
   destination IP.
 
+## How it works
+
+```text
+  snitch run -- cmd            snitch attach --pid N          snitch inspect file.pcap(ng)
+         |                            |                                   |
+         +------------+---------------+                                   |
+                      |                                                   |
+   capture/__init__.py  make_capture(): pick the backend for this OS      |
+     macOS  macos_pktap.py  tcpdump -i pktap,all -P -U -w -               |
+                            kernel stamps pid + effective pid             |
+     Linux  linux_proc.py   tcpdump -i any -U -w -                        |
+                            + /proc/<pid>/fd and /proc/net socket map     |
+                      |                                                   |
+   process.py  run_target / watch_pid: PidTree of the target,             |
+               polled every 10ms (libproc on macOS, /proc on Linux)       |
+                      |  raw bytes, teed to --save-pcap                   |
+                      v                                                   v
+   capture/pcap_reader.py  pcap + pcapng (incl. Apple process blocks) -> RawPacket
+                      |
+                      v
+   parsers/  link -> ip -> transport -> dns | tls | http       pure struct, never raise
+                      |
+                      v
+   flows.py  packets -> client/server flows, TCP reassembly, passive DNS cache,
+             select_flows(): keep flows whose pid or effective pid is in the tree
+                      |
+                      v
+   policy.py  allowlists + RAW_IP_NO_DNS / DOH_DOT_EVASION / PLAINTEXT_HTTP
+                      |
+                      v
+   report.py  rich table | JSON (--json FILE or -)   ->   exit 0 / 1 / 2
+```
+
+Everything below the capture box is plain Python on bytes: no Scapy, no dpkt, no tshark.
+On macOS the pids travel inside the saved pcapng, so `inspect --pid` gives the same verdict
+as the live run that saved it.
+
 ## macOS notes
 
 **Why sudo.** `pktap` is the only macOS capture interface where the kernel stamps every packet
@@ -211,6 +265,31 @@ lookup happened elsewhere or was cached doesn't get a false `RAW_IP_NO_DNS`.
 **If uv leaves root-owned files** in `.venv` after a `sudo uv run`, fix it with
 `sudo chown -R $(whoami) .venv`.
 
+## Linux notes
+
+Linux packets carry no process info, so `snitch` builds the link itself. tcpdump captures on
+`any` (`DLT_LINUX_SLL`/`SLL2`), and on every 10ms tick of the process tracker `snitch`:
+
+1. walks the target tree through `/proc/<pid>/task/*/children`,
+2. reads each process's `socket:[inode]` links in `/proc/<pid>/fd` and its name from
+   `/proc/<pid>/comm`,
+3. looks those inodes up in `/proc/net/{tcp,tcp6,udp,udp6}` (little-endian hex addresses,
+   hex ports) and remembers which `(proto, local ip:port, remote ip:port)` belonged to which pid.
+
+After the capture, each packet is matched on the full tuple in either direction, falling back
+to `(proto, local port)` for unconnected UDP sockets, which is how a resolver library's DNS
+`sendto()` gets attributed. Sockets are remembered after they close, so a lookup that lasted
+a few milliseconds still counts.
+
+The pid matching lives in memory only. A Linux `--save-pcap` file is plain
+`tcpdump -i any` output, so the replay hint leaves out `--pid` and says so, and
+`snitch inspect --pid` on a capture with no process info at all exits `2` instead of
+filtering everything away into a false CLEAN.
+
+With systemd-resolved, the target's DNS goes to `127.0.0.53` and shows up as a loopback flow
+carrying the query names, so `fail_on_dns_only` still catches it. Run it with `sudo`: reading
+other users' `/proc/<pid>/fd` and capturing on `any` both need root.
+
 ## Flags on flows
 
 | Flag | Meaning |
@@ -222,9 +301,12 @@ lookup happened elsewhere or was cached doesn't get a false `RAW_IP_NO_DNS`.
 ## Limits
 
 - Audit only. Nothing is blocked, no TLS is decrypted, no CA is installed.
-- macOS only for now. Linux (`/proc` attribution) and `snitch attach --pid` are next.
+- macOS and Linux only. Windows isn't supported.
 - Child processes are found by polling every 10ms. A child that starts, connects and exits
-  between two polls can be missed.
+  between two polls can be missed. On Linux the same goes for a socket opened and closed
+  between two polls.
+- On Linux, attribution assumes the target shares snitch's network namespace (containers
+  need snitch inside them) and a little-endian kernel (x86, arm64).
 - Encrypted ClientHello (ECH) hides SNI, and DoH inside an app looks like any other HTTPS. The
   DoH flag only knows the big public resolver IPs.
 - QUIC/HTTP3 payloads aren't decoded. The flow still shows up, judged by IP and DNS.

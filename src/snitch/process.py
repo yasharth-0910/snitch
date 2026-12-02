@@ -75,10 +75,14 @@ def give_to_invoking_user(path: str) -> None:
 
 
 def list_children(pid: int) -> list[int]:
-    """Direct children of pid (macOS libproc; Linux /proc arrives in M3)."""
+    """Direct children of pid: libproc on macOS, /proc/<pid>/task/*/children on Linux."""
     global _libproc
+    if sys.platform.startswith("linux"):
+        from snitch.capture.linux_proc import proc_children
+
+        return proc_children(pid)
     if sys.platform != "darwin":
-        raise NotImplementedError("child listing is macOS-only until M3")
+        raise NotImplementedError(f"no child-process listing for {sys.platform}")
     if _libproc is None:
         _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     buf = (ctypes.c_int * 4096)()
@@ -115,15 +119,51 @@ class PidTree:
 
 @dataclass
 class TargetResult:
-    returncode: int
+    returncode: int | None  # None for attach: we don't own the process, so no exit status
     pids: set[int] = field(default_factory=set)
     interrupted: bool = False
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # exists, just not ours to signal
+        return True
+    return True
+
+
+def _track(tree: PidTree, keep_going: Callable[[], bool],
+           on_signal: Callable[[int, int], bool], interval: float,
+           on_poll: Callable[[set[int]], None] | None) -> int:
+    """Poll the tree (and the capture backend) until keep_going() is False or on_signal()
+    says stop. on_signal gets (signum, how many signals so far). Returns that count."""
+    interrupts, stop = 0, False
+
+    def handler(signum, _frame):
+        nonlocal interrupts, stop
+        interrupts += 1
+        stop = on_signal(signum, interrupts) or stop
+
+    old = {s: signal.signal(s, handler) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        while not stop and keep_going():
+            tree.refresh()
+            if on_poll:
+                on_poll(tree.pids)
+            time.sleep(interval)
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+    return interrupts
 
 
 def run_target(cmd: list[str], exclude: Iterable[int] = (), interval: float = 0.01,
                popen_kwargs: dict | None = None,
                children: Callable[[int], Iterable[int]] = list_children,
-               stdout: int | None = None) -> TargetResult:
+               stdout: int | None = None,
+               on_poll: Callable[[set[int]], None] | None = None) -> TargetResult:
     """Run cmd to completion while polling its process tree.
 
     Ctrl+C reaches the target directly (same foreground process group); we just note it.
@@ -134,22 +174,25 @@ def run_target(cmd: list[str], exclude: Iterable[int] = (), interval: float = 0.
         kwargs["stdout"] = stdout
     proc = subprocess.Popen(cmd, **kwargs)
     tree = PidTree(proc.pid, {os.getpid(), *exclude}, children)
-    interrupts = 0
 
-    def on_signal(signum, _frame):
-        nonlocal interrupts
-        interrupts += 1
+    def on_signal(signum: int, count: int) -> bool:
         if signum == signal.SIGTERM:
             proc.terminate()
-        elif interrupts > 1:
+        elif count > 1:
             proc.kill()
+        return False  # keep tracking until the target actually exits
 
-    old = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        while proc.poll() is None:
-            tree.refresh()
-            time.sleep(interval)
-    finally:
-        for s, handler in old.items():
-            signal.signal(s, handler)
+    interrupts = _track(tree, lambda: proc.poll() is None, on_signal, interval, on_poll)
+    proc.wait()
     return TargetResult(proc.returncode, tree.pids, interrupts > 0)
+
+
+def watch_pid(pid: int, exclude: Iterable[int] = (), interval: float = 0.01,
+              children: Callable[[int], Iterable[int]] = list_children,
+              on_poll: Callable[[set[int]], None] | None = None) -> TargetResult:
+    """Track an existing process tree until the root exits or snitch gets Ctrl+C/SIGTERM.
+    The attached process is never signalled: stopping the audit leaves it running."""
+    tree = PidTree(pid, {os.getpid(), *exclude}, children)
+    interrupts = _track(tree, lambda: pid_alive(pid), lambda signum, count: True,
+                        interval, on_poll)
+    return TargetResult(None, tree.pids, interrupts > 0)

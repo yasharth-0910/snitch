@@ -61,3 +61,18 @@ def test_raw_ip_doh_then_offline_inspect(tmp_path):
     pids = [str(p) for f in json.loads(report.read_text())["flows"] for p in f["pids"]]
     pid_args = [a for p in set(pids) for a in ("--pid", p)]
     assert snitch("inspect", str(pcap), *pid_args).returncode == 1
+
+
+def test_attach_catches_traffic_from_running_process(tmp_path):
+    import threading
+
+    report = tmp_path / "a.json"
+    script = "sleep 2; curl -s https://example.com -o /dev/null; sleep 0.5"
+    target = subprocess.Popen(["sh", "-c", script])
+    threading.Thread(target=target.wait, daemon=True).start()  # reap it, or it lingers
+    r = snitch("attach", "--pid", str(target.pid), "--json", str(report))
+    assert r.returncode == 1, r.stdout + r.stderr
+    data = json.loads(report.read_text())
+    assert data["command"] == "attach" and data["target_exit_code"] is None
+    assert target.pid in data["target_pids"] and len(data["target_pids"]) >= 2  # sh + curl
+    assert any(f["sni"] == "example.com" for f in data["flows"])
