@@ -112,6 +112,8 @@ class FlowEvent:
     byte_count: int = 0
     pids: set[int] = field(default_factory=set)
     comms: set[str] = field(default_factory=set)
+    epids: set[int] = field(default_factory=set)  # macOS "effective" process (on whose behalf)
+    ecomms: set[str] = field(default_factory=set)
     dns_queries: list[str] = field(default_factory=list)
     dns_names: list[str] = field(default_factory=list)  # names whose answers pointed at dst
     resolved: bool = False  # dst was reached via a name seen in DNS traffic
@@ -137,6 +139,7 @@ class AuditReport:
     packets: int
     flows: list[FlowEvent]
     violations: list[Violation]
+    target_exit_code: int | None = None
 
     @property
     def clean(self) -> bool:

@@ -33,6 +33,15 @@ def _names(flow: FlowEvent) -> list[str]:
     return out
 
 
+def _procs(flow: FlowEvent) -> str:
+    """'curl' for curl's own packets, 'mDNSResponder (for curl)' for delegated ones."""
+    own = sorted(flow.comms - {"kernel_task"} - flow.ecomms)
+    eff = sorted(flow.ecomms)
+    if own and eff:
+        return f"{','.join(own)} (for {','.join(eff)})"
+    return ",".join(own or eff)
+
+
 def render(report: AuditReport, console: Console | None = None) -> None:
     console = console or Console()
     reasons = {id(v.flow): v.reason for v in report.violations}
@@ -49,7 +58,7 @@ def render(report: AuditReport, console: Console | None = None) -> None:
 
     table = Table(show_lines=False, header_style="bold")
     for col in ("PID", "Process", "Proto", "Destination", "Host / SNI / DNS", "Verdict"):
-        table.add_column(col, no_wrap=col in ("Proto", "Destination"))
+        table.add_column(col, no_wrap=col == "Proto", overflow="fold")
     ordered = sorted(report.flows, key=lambda f: (id(f) not in reasons, f.first_ts))
     for flow in ordered:
         reason = reasons.get(id(flow))
@@ -59,10 +68,10 @@ def render(report: AuditReport, console: Console | None = None) -> None:
         if reason:
             verdict += f"\n[dim]{escape(reason)}[/]"
         table.add_row(
-            ",".join(map(str, sorted(flow.pids))) or "-",
-            escape(",".join(sorted(flow.comms))) or "-",
+            ",".join(map(str, sorted((flow.pids | flow.epids) - {0}))) or "-",
+            escape(_procs(flow)) or "-",
             flow.proto,
-            escape(_dest(flow)) + f" [dim]{flow.scope}[/]",
+            escape(_dest(flow)) + f"\n[dim]{flow.scope}[/]",
             escape("\n".join(_names(flow))) or "-",
             verdict,
         )
@@ -79,6 +88,7 @@ def to_dict(report: AuditReport) -> dict:
         "source": report.source,
         "verdict": "CLEAN" if report.clean else "LEAK_DETECTED",
         "exit_code": report.exit_code,
+        "target_exit_code": report.target_exit_code,
         "summary": {
             "packets": report.packets,
             "flows": len(report.flows),
@@ -96,6 +106,8 @@ def to_dict(report: AuditReport) -> dict:
                 "scope": f.scope,
                 "pids": sorted(f.pids),
                 "processes": sorted(f.comms),
+                "epids": sorted(f.epids),
+                "effective_processes": sorted(f.ecomms),
                 "packets": f.packets,
                 "bytes": f.byte_count,
                 "first_ts": f.first_ts,

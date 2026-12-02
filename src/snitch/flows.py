@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections import defaultdict
 from collections.abc import Iterable
 
@@ -60,8 +61,9 @@ def build_flows(packets: Iterable[RawPacket]) -> tuple[list[FlowEvent], int]:
     """Returns (flows sorted by first packet, total packets read)."""
     flows: dict[FlowKey, FlowEvent] = {}
     streams: dict[FlowKey, dict[int, bytes]] = {}
+    # Passive DNS cache: answers from *every* DNS packet in the capture, whoever it belongs to.
+    # On macOS that includes mDNSResponder's replies, so target flows still correlate.
     answers: dict[str, set[str]] = defaultdict(set)  # ip -> names that resolved to it
-    queried: set[str] = set()
     count = 0
 
     for raw in packets:
@@ -103,6 +105,12 @@ def build_flows(packets: Iterable[RawPacket]) -> tuple[list[FlowEvent], int]:
             flow.pids.add(pid)
         if comm:
             flow.comms.add(comm)
+        epid = frame.epid if frame.epid is not None else raw.epid
+        ecomm = frame.ecomm or raw.ecomm
+        if epid is not None:
+            flow.epids.add(epid)
+        if ecomm:
+            flow.ecomms.add(ecomm)
 
         if seg is None or not seg.payload:
             continue
@@ -110,7 +118,6 @@ def build_flows(packets: Iterable[RawPacket]) -> tuple[list[FlowEvent], int]:
             msg = parse_dns(seg.payload[2:] if proto == "tcp" else seg.payload)
             if msg is not None:
                 names = [q.name for q in msg.questions]
-                queried.update(names)
                 flow.dns_queries.extend(n for n in names if n not in flow.dns_queries)
                 for ans in msg.answers:
                     if ans.rtype in (TYPE_A, TYPE_AAAA):
@@ -132,7 +139,26 @@ def build_flows(packets: Iterable[RawPacket]) -> tuple[list[FlowEvent], int]:
 
     for flow in flows.values():
         flow.dns_names = sorted(answers.get(flow.dst, ()))
+        # A TLS/HTTP hostname also counts: mDNSResponder answers repeat lookups from its cache
+        # without touching the wire, and that must not look like raw-IP egress.
         flow.resolved = bool(flow.dns_names) or any(
-            n in queried for n in (flow.sni, flow.http_host) if n
+            _is_hostname(n) for n in (flow.sni, flow.http_host) if n
         )
     return sorted(flows.values(), key=lambda f: f.first_ts), count
+
+
+def _is_hostname(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return True
+    return False
+
+
+def select_flows(flows: Iterable[FlowEvent], pids: set[int]) -> list[FlowEvent]:
+    """Flows where any packet's pid OR effective pid is in `pids`.
+
+    Working per flow, not per packet, keeps the packets the kernel could not attribute
+    (mDNSResponder's outbound queries carry no pid/epid at all, only its replies do).
+    """
+    return [f for f in flows if (f.pids | f.epids) & pids]
