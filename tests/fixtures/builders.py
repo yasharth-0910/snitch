@@ -85,7 +85,7 @@ def dns_query(name: str, qtype: int = 1, msg_id: int = 0x1234) -> bytes:
 
 
 def dns_response(name: str, ips: list[str], cname: str | None = None,
-                 msg_id: int = 0x1234) -> bytes:
+                 msg_id: int = 0x1234, qtype: int = 1) -> bytes:
     """Answers use 0xC00C pointers back to the question name, like real resolvers."""
     answers = []
     owner = b"\xc0\x0c"
@@ -98,7 +98,7 @@ def dns_response(name: str, ips: list[str], cname: str | None = None,
         rtype = 1 if addr.version == 4 else 28
         answers.append(owner + struct.pack("!HHIH", rtype, 1, 60, len(addr.packed)) + addr.packed)
     hdr = struct.pack("!6H", msg_id, 0x8180, 1, len(answers), 0, 0)
-    return hdr + _qname(name) + struct.pack("!HH", 1, 1) + b"".join(answers)
+    return hdr + _qname(name) + struct.pack("!HH", qtype, 1) + b"".join(answers)
 
 
 def _ext(etype: int, body: bytes) -> bytes:

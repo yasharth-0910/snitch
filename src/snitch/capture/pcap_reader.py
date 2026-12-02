@@ -39,6 +39,20 @@ _SHB_MAGIC = struct.pack("<I", BT_SHB)  # palindrome, same either way
 _MAX_BLOCK = 64 * 1024 * 1024
 
 
+def empty_pcapng(linktype: int = 1, snaplen: int = 524288) -> bytes:
+    """Smallest valid pcapng: one Section Header Block + one Interface Description Block.
+
+    Used when a capture saw zero packets, so --save-pcap still produces a file that
+    `snitch inspect` and Wireshark open (Apple tcpdump writes nothing at all in that case).
+    """
+    shb_body = struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1)  # BOM, v1.0, section length unknown
+    idb_body = struct.pack("<HHI", linktype, 0, snaplen)
+    return b"".join(
+        struct.pack("<II", btype, 12 + len(body)) + body + struct.pack("<I", 12 + len(body))
+        for btype, body in ((BT_SHB, shb_body), (BT_IDB, idb_body))
+    )
+
+
 class PcapError(ValueError):
     pass
 

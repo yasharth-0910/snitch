@@ -246,6 +246,31 @@ def test_silent_stream_is_an_error_unless_tcpdump_saw_zero(tmp_path, stats):
         cap.stop(drain=0.05)
 
 
+ZERO_STATS = "0 packets captured\n0 packets received by filter\n0 packets dropped by kernel\n"
+
+
+def test_zero_packet_save_pcap_is_valid_and_inspects_clean(tmp_path, capsys):
+    saved = tmp_path / "quiet.pcapng"
+    cap = PktapCapture(str(saved), cmd=_fake_tcpdump(tmp_path, b"", stats=ZERO_STATS))
+    cap.start()
+    assert cap.stop(drain=0.05) == []
+    assert saved.read_bytes()[:4] == b"\x0a\x0d\x0d\x0a"
+    with saved.open("rb") as fh:
+        assert list(read_packets(fh)) == []
+    capsys.readouterr()
+    assert main(["inspect", str(saved)]) == 0
+    assert "CLEAN" in capsys.readouterr().out
+
+
+def test_silent_failure_with_save_pcap_still_errors(tmp_path):
+    saved = tmp_path / "broken.pcapng"
+    cap = PktapCapture(str(saved), cmd=_fake_tcpdump(tmp_path, b"", stats=""))
+    cap.start()
+    with pytest.raises(CaptureError, match="after 0 bytes"):
+        cap.stop(drain=0.05)
+    assert saved.read_bytes() == b""  # no fake "clean" evidence file
+
+
 def test_zero_packets_captured_is_a_clean_empty_capture(tmp_path):
     stats = "0 packets captured\n0 packets received by filter\n0 packets dropped by kernel\n"
     cap = PktapCapture(cmd=_fake_tcpdump(tmp_path, b"", stats=stats))

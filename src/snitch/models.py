@@ -114,7 +114,8 @@ class FlowEvent:
     comms: set[str] = field(default_factory=set)
     epids: set[int] = field(default_factory=set)  # macOS "effective" process (on whose behalf)
     ecomms: set[str] = field(default_factory=set)
-    dns_queries: list[str] = field(default_factory=list)
+    dns_queries: list[str] = field(default_factory=list)  # unique names, for policy
+    dns_lookups: list[tuple[str, str]] = field(default_factory=list)  # unique (qtype, name)
     dns_names: list[str] = field(default_factory=list)  # names whose answers pointed at dst
     resolved: bool = False  # dst was reached via a name seen in DNS traffic
     sni: str | None = None

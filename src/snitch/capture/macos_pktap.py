@@ -15,7 +15,7 @@ import time
 from typing import BinaryIO
 
 from snitch.capture.base import CaptureError
-from snitch.capture.pcap_reader import PcapError, read_packets
+from snitch.capture.pcap_reader import PcapError, empty_pcapng, read_packets
 from snitch.models import RawPacket
 
 # -P (--apple-pcapng) pins the pcapng format the reader was verified against.
@@ -96,7 +96,11 @@ class PktapCapture:
             self._proc.terminate()
         self._shutdown()
         if self._error is not None and self._nothing_captured():
-            return self.packets  # quiet run: Apple tcpdump writes no header with 0 packets
+            # Quiet run: Apple tcpdump wrote no header at all, so give --save-pcap a real one.
+            if self.save_pcap:
+                with open(self.save_pcap, "wb") as fh:
+                    fh.write(empty_pcapng())
+            return self.packets
         if self._error is not None:
             got = self._tee.bytes_read if self._tee else 0
             stderr = " ".join(line.strip() for line in self._stderr if line.strip())

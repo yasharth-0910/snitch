@@ -57,6 +57,27 @@ def test_policy_file(leak_pcap, tmp_path):
     assert main(["inspect", str(leak_pcap), "--policy", str(pol)]) == 0
 
 
+def test_dual_stack_lookups_are_distinct(tmp_path, capsys, monkeypatch):
+    host = "www.wikipedia.org"
+
+    def lookup(sport, qtype, ip, ts):
+        q = b.dns_query(host, qtype=qtype, msg_id=sport)
+        r = b.dns_response(host, [ip], msg_id=sport, qtype=qtype)
+        return [(ts, b.ether(b.ipv4(b.LOCAL, b.RESOLVER, 17, b.udp(sport, 53, q)))),
+                (ts + 0.01, b.ether(b.ipv4(b.RESOLVER, b.LOCAL, 17, b.udp(53, sport, r))))]
+
+    path = tmp_path / "dual.pcap"
+    path.write_bytes(b.pcap(lookup(60001, 1, "185.15.59.224", 1.0)
+                            + lookup(60002, 28, "2a02:ec80:300:ed1a::1", 1.1)))
+    out = tmp_path / "r.json"
+    monkeypatch.setenv("COLUMNS", "200")
+    assert main(["inspect", str(path), "--json", str(out)]) == 1
+    text = capsys.readouterr().out
+    assert f"dns? A {host}" in text and f"dns? AAAA {host}" in text
+    lookups = [f["dns_lookups"] for f in json.loads(out.read_text())["flows"]]
+    assert lookups == [[{"type": "A", "name": host}], [{"type": "AAAA", "name": host}]]
+
+
 def test_pcapng_pktap_attribution(tmp_path):
     frames = [(ts, b.pktap(data, DLT_EN10MB, 4242, "curl"), None, None)
               for ts, data in b.curl_example_frames()]

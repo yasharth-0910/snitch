@@ -2,7 +2,7 @@ import random
 
 import pytest
 
-from snitch.parsers.dns import parse_dns, read_name
+from snitch.parsers.dns import parse_dns, qtype_name, read_name
 from snitch.parsers.http import parse_http_request
 from snitch.parsers.ip import classify, parse_ip
 from snitch.parsers.link import (
@@ -136,6 +136,14 @@ def test_dns_response_compression_cname_a_aaaa():
         ("edge.cdn.net", 1, "93.184.215.14"),
         ("edge.cdn.net", 28, "2606:2800::1"),
     ]
+
+
+@pytest.mark.parametrize("qtype,name", [
+    (1, "A"), (28, "AAAA"), (65, "HTTPS"), (5, "CNAME"), (16, "TXT"), (33, "SRV"),
+    (64, "SVCB"), (99, "TYPE99"), (65280, "TYPE65280"),
+])
+def test_qtype_names(qtype, name):
+    assert qtype_name(qtype) == name
 
 
 def test_dns_cyclic_pointer_returns_none():

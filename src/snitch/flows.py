@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 
 from snitch.models import FlowEvent, RawPacket, TransportSegment
-from snitch.parsers.dns import TYPE_A, TYPE_AAAA, parse_dns
+from snitch.parsers.dns import TYPE_A, TYPE_AAAA, parse_dns, qtype_name
 from snitch.parsers.http import parse_http_request
 from snitch.parsers.ip import classify, parse_ip
 from snitch.parsers.link import parse_link
@@ -119,6 +119,9 @@ def build_flows(packets: Iterable[RawPacket]) -> tuple[list[FlowEvent], int]:
             if msg is not None:
                 names = [q.name for q in msg.questions]
                 flow.dns_queries.extend(n for n in names if n not in flow.dns_queries)
+                for q in msg.questions:
+                    if (lookup := (qtype_name(q.qtype), q.name)) not in flow.dns_lookups:
+                        flow.dns_lookups.append(lookup)
                 for ans in msg.answers:
                     if ans.rtype in (TYPE_A, TYPE_AAAA):
                         answers[ans.value].update(names)

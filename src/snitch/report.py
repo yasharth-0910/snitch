@@ -28,7 +28,7 @@ def _names(flow: FlowEvent) -> list[str]:
         out.append(f"sni {flow.sni}")
     if flow.http_host:
         out.append(f"http {flow.http_host}")
-    out += [f"dns? {q}" for q in flow.dns_queries]
+    out += [f"dns? {qtype} {name}" for qtype, name in flow.dns_lookups]
     out += [f"dns= {n}" for n in flow.dns_names if n not in (flow.sni, flow.http_host)]
     return out
 
@@ -113,6 +113,7 @@ def to_dict(report: AuditReport) -> dict:
                 "first_ts": f.first_ts,
                 "last_ts": f.last_ts,
                 "dns_queries": list(f.dns_queries),
+                "dns_lookups": [{"type": t, "name": n} for t, n in f.dns_lookups],
                 "dns_names": list(f.dns_names),
                 "sni": f.sni,
                 "alpn": list(f.alpn),

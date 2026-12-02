@@ -8,9 +8,18 @@ import struct
 from snitch.models import DNSAnswer, DNSMessage, DNSQuestion
 
 TYPE_A, TYPE_CNAME, TYPE_AAAA = 1, 5, 28
+QTYPE_NAMES = {
+    1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA",
+    33: "SRV", 35: "NAPTR", 64: "SVCB", 65: "HTTPS", 255: "ANY",
+}
 MAX_JUMPS = 16  # compression pointers followed per name; stops 0xC0 loops
 _MAX_NAME = 255
 _MAX_RECORDS = 64
+
+
+def qtype_name(qtype: int) -> str:
+    """Mnemonic for a query type, RFC 3597 style TYPE<n> for anything unlisted."""
+    return QTYPE_NAMES.get(qtype, f"TYPE{qtype}")
 
 
 def read_name(buf: bytes, off: int) -> tuple[str, int] | None:
