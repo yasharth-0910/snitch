@@ -14,14 +14,15 @@ from snitch.flows import build_flows, select_flows
 from snitch.models import AuditReport, FlowEvent, Policy
 from snitch.policy import PolicyError, build_policy, evaluate
 from snitch.process import give_to_invoking_user, run_target
-from snitch.report import render, write_json
+from snitch.report import render, to_json, write_json
 
 EXIT_CLEAN, EXIT_LEAK, EXIT_ERROR = 0, 1, 2
 
 
 def _policy_args() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--policy", metavar="FILE", help="snitch.toml policy file")
+    p.add_argument("--policy", metavar="FILE",
+                   help="TOML policy file (never auto-loaded: only used when passed)")
     lo = p.add_mutually_exclusive_group()
     lo.add_argument("--no-loopback", dest="allow_loopback", action="store_false", default=None,
                     help="treat loopback traffic as a violation")
@@ -31,8 +32,19 @@ def _policy_args() -> argparse.ArgumentParser:
                    help="allow a hostname; leading '*.' wildcard ok (repeatable)")
     p.add_argument("--allow-cidr", action="append", default=[], metavar="CIDR",
                    help="allow a network (repeatable)")
-    p.add_argument("--json", metavar="FILE", help="also write a JSON report here")
+    p.add_argument("--json", metavar="FILE",
+                   help="write a JSON report to FILE, or '-' for JSON-only stdout")
     return p
+
+
+def _pid_list(text: str) -> list[int]:
+    try:
+        pids = [int(p) for p in text.split(",") if p.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bad pid list {text!r}") from None
+    if not pids or any(p < 0 for p in pids):
+        raise argparse.ArgumentTypeError(f"bad pid list {text!r}")
+    return pids
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,8 +62,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     inspect = sub.add_parser("inspect", parents=[common], help="audit a saved pcap/pcapng")
     inspect.add_argument("file")
-    inspect.add_argument("--pid", type=int, action="append", default=[],
-                         help="only audit flows from this pid/effective pid (repeatable)")
+    inspect.add_argument("--pid", type=_pid_list, action="append", default=[],
+                         help="only audit flows from these pids/effective pids "
+                              "(comma-separated, repeatable)")
     return parser
 
 
@@ -60,12 +73,36 @@ def _error(msg: str) -> int:
     return EXIT_ERROR
 
 
-def _finish(command: str, source: str, policy: Policy, flows: list[FlowEvent], json_path,
-            target_exit_code: int | None = None) -> int:
+def _replay_hint(args: argparse.Namespace, pids: list[int]) -> str:
+    """snitch inspect command that reproduces this run's verdict from the saved capture."""
+    cmd = ["snitch", "inspect", args.save_pcap]
+    if pids:
+        cmd += ["--pid", ",".join(map(str, pids))]
+    if args.policy:
+        cmd += ["--policy", args.policy]
+    if args.allow_loopback is False:
+        cmd.append("--no-loopback")
+    for host in args.allow_host:
+        cmd += ["--allow-host", host]
+    for cidr in args.allow_cidr:
+        cmd += ["--allow-cidr", cidr]
+    return f"saved capture: {args.save_pcap}\nreplay this run: {shlex.join(cmd)}"
+
+
+def _finish(command: str, source: str, policy: Policy, flows: list[FlowEvent],
+            args: argparse.Namespace, target_exit_code: int | None = None,
+            target_pids: list[int] | None = None) -> int:
+    json_path = args.json
+    saved = getattr(args, "save_pcap", None)
     packets = sum(f.packets for f in flows)
     report = AuditReport(command, source, policy, packets, flows, evaluate(flows, policy),
-                         target_exit_code)
+                         target_exit_code, saved, sorted(target_pids or []))
+    if json_path == "-":  # stdout is JSON and nothing else
+        sys.stdout.write(to_json(report))
+        return report.exit_code
     render(report)
+    if saved:
+        print(_replay_hint(args, report.target_pids))
     if json_path:
         try:
             write_json(report, json_path)
@@ -88,9 +125,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         return _error(str(e))
     except OSError as e:
         return _error(f"{args.file}: {e.strerror}")
-    if args.pid:
-        flows = select_flows(flows, set(args.pid))
-    return _finish("inspect", args.file, policy, flows, args.json)
+    pids = {p for group in args.pid for p in group}
+    if pids:
+        flows = select_flows(flows, pids)
+    return _finish("inspect", args.file, policy, flows, args, target_pids=sorted(pids))
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -115,7 +153,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         return _error(str(e))
     result, launch_error = None, None
     try:
-        result = run_target(cmd, exclude={capture.pid})
+        # With --json -, the target's own output must not land in our JSON stdout.
+        result = run_target(cmd, exclude={capture.pid}, stdout=2 if args.json == "-" else None)
     except (OSError, ValueError) as e:
         detail = e.strerror if isinstance(e, OSError) and e.strerror else e
         launch_error = f"cannot run {cmd[0]}: {detail}"
@@ -133,7 +172,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     flows = select_flows(flows, result.pids)
     if result.interrupted:
         print("snitch: target interrupted, reporting what was captured", file=sys.stderr)
-    return _finish("run", shlex.join(cmd), policy, flows, args.json, result.returncode)
+    return _finish("run", shlex.join(cmd), policy, flows, args, result.returncode,
+                   sorted(result.pids))
 
 
 def main(argv: list[str] | None = None) -> int:

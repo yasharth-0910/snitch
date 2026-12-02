@@ -1,0 +1,25 @@
+# snitch policy. Only used when passed explicitly: snitch run --policy examples/snitch.toml -- ...
+# CLI flags stack on top: --allow-host / --allow-cidr add to these lists,
+# --no-loopback / --allow-loopback override allow_loopback.
+
+[policy]
+allow_loopback = true           # local model servers (ollama on 127.0.0.1:11434) are fine
+allow_private_lan = false       # 10/8, 192.168/16, fd00::/8, link-local, multicast
+fail_on_dns_only = true         # a DNS lookup of a non-allowlisted name is already a leak
+flag_doh_evasion = true         # tag 1.1.1.1 / 8.8.8.8 / 9.9.9.9 ... on 443 or 853
+flag_raw_ip_without_dns = true  # tag public IPs reached with no hostname seen
+
+# Exact names, or a leading "*." for subdomains ("*.huggingface.co" does not match the apex).
+allow_hosts = [
+  # "huggingface.co",
+  # "*.huggingface.co",
+]
+
+allow_cidrs = [
+  # "192.168.1.0/24",
+]
+
+# If set, host/CIDR allowances only count on these destination ports.
+allow_ports = [
+  # 443,
+]

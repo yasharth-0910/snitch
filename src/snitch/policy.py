@@ -46,6 +46,8 @@ def build_policy(
             raise PolicyError(f"cannot read policy {path}: {e.strerror}") from e
         except tomllib.TOMLDecodeError as e:
             raise PolicyError(f"invalid TOML in {path}: {e}") from e
+        if "policy" in data and (extra := set(data) - {"policy"}):
+            raise PolicyError(f"unknown top-level key(s) in {path}: {', '.join(sorted(extra))}")
         raw = data.get("policy", data)
         if not isinstance(raw, dict):
             raise PolicyError("[policy] must be a table")

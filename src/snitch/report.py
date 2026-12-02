@@ -89,6 +89,8 @@ def to_dict(report: AuditReport) -> dict:
         "verdict": "CLEAN" if report.clean else "LEAK_DETECTED",
         "exit_code": report.exit_code,
         "target_exit_code": report.target_exit_code,
+        "saved_pcap": report.saved_pcap,
+        "target_pids": list(report.target_pids),
         "summary": {
             "packets": report.packets,
             "flows": len(report.flows),
@@ -129,5 +131,9 @@ def to_dict(report: AuditReport) -> dict:
     }
 
 
+def to_json(report: AuditReport) -> str:
+    return json.dumps(to_dict(report), indent=2) + "\n"
+
+
 def write_json(report: AuditReport, path: str | Path) -> None:
-    Path(path).write_text(json.dumps(to_dict(report), indent=2) + "\n")
+    Path(path).write_text(to_json(report))

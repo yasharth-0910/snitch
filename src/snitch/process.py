@@ -122,13 +122,16 @@ class TargetResult:
 
 def run_target(cmd: list[str], exclude: Iterable[int] = (), interval: float = 0.01,
                popen_kwargs: dict | None = None,
-               children: Callable[[int], Iterable[int]] = list_children) -> TargetResult:
+               children: Callable[[int], Iterable[int]] = list_children,
+               stdout: int | None = None) -> TargetResult:
     """Run cmd to completion while polling its process tree.
 
     Ctrl+C reaches the target directly (same foreground process group); we just note it.
     A second Ctrl+C kills the target. SIGTERM to snitch is forwarded as SIGTERM.
     """
-    kwargs = drop_privileges_kwargs() if popen_kwargs is None else popen_kwargs
+    kwargs = dict(drop_privileges_kwargs() if popen_kwargs is None else popen_kwargs)
+    if stdout is not None:
+        kwargs["stdout"] = stdout
     proc = subprocess.Popen(cmd, **kwargs)
     tree = PidTree(proc.pid, {os.getpid(), *exclude}, children)
     interrupts = 0

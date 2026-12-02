@@ -141,6 +141,8 @@ class AuditReport:
     flows: list[FlowEvent]
     violations: list[Violation]
     target_exit_code: int | None = None
+    saved_pcap: str | None = None
+    target_pids: list[int] = field(default_factory=list)
 
     @property
     def clean(self) -> bool:
